@@ -7,10 +7,10 @@
 // A minimal application:
 //
 //	app := latte.New()
-//	app.GET("/hello/:name", func(ctx *latte.Ctx) {
-//		_ = ctx.Text("Hello, " + ctx.Param("name"))
+//	app.GET("/hello/:name", func(ctx *latte.Ctx) error {
+//		return ctx.Text("Hello, " + ctx.Param("name"))
 //	})
-//	log.Fatal(app.Listen(":8080"))
+//	log.Fatal(app.Run())
 //
 // Register all routes and middleware before the server starts. Registering
 // routes while requests are being served is not safe.
@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,7 +41,35 @@ type Map = map[string]any
 type M = map[string]any
 
 // HandlerFunc defines the signature for route handlers and middleware.
-type HandlerFunc func(*Ctx)
+// Return a non-nil error to stop the chain. If the handler has not written a
+// response yet, the error is passed to Config.ErrorHandler (500 by default).
+type HandlerFunc func(*Ctx) error
+
+// HTTPError is an error with an HTTP status. Returning it from a handler
+// makes the default error handler respond with that status and message.
+type HTTPError struct {
+	Status  int
+	Message string
+}
+
+// Error implements the error interface.
+func (e *HTTPError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	return http.StatusText(e.Status)
+}
+
+// NewError builds an HTTPError. Use it for expected failures such as
+// validation or missing resources:
+//
+//	return latte.NewError(404, "user not found")
+func NewError(status int, message string) *HTTPError {
+	return &HTTPError{Status: status, Message: message}
+}
 
 // MiddlewareFunc is an alias for HandlerFunc for semantic clarity when defining middleware.
 type MiddlewareFunc = HandlerFunc
@@ -54,6 +83,12 @@ const (
 
 	// maxPooledBufferCap stops unusually large buffers from being kept in the pool forever.
 	maxPooledBufferCap = 64 << 10 // 64 KB
+
+	// defaultRunAddr is the address used by Run when none is given.
+	defaultRunAddr = ":3000"
+
+	// defaultShutdownTimeout is how long Run waits for in-flight requests.
+	defaultShutdownTimeout = 10 * time.Second
 )
 
 // Config configures a latte application instance. The zero value is valid.
@@ -112,7 +147,14 @@ type Config struct {
 	// DisableBanner suppresses the startup banner printed by Listen.
 	DisableBanner bool
 
-	// ErrorHandler handles internal framework errors (such as JSON encoding or template render failures).
+	// Debug turns on verbose error responses. When false, unexpected errors
+	// return "internal server error" and the real message is logged.
+	// If APP_DEBUG, app_debug or app.debug is set in the environment or in a
+	// loaded config file, that value overrides Debug.
+	Debug bool
+
+	// ErrorHandler handles errors returned by handlers and middleware when no
+	// response has been written yet. The default handler writes JSON.
 	ErrorHandler func(*Ctx, error)
 
 	// NotFoundHandler handles requests that match no route and no static file.
@@ -213,6 +255,7 @@ func New(cfg ...Config) *App {
 			log.Printf("[latte] warning: failed to load config %q: %v", f, err)
 		}
 	}
+	app.applyDebugFromEnv()
 
 	// Initialize the template engine if a View pattern is provided.
 	if c.View != "" {
@@ -233,19 +276,56 @@ func New(cfg ...Config) *App {
 }
 
 func defaultErrorHandler(ctx *Ctx, err error) {
-	if err == nil {
+	if err == nil || ctx == nil || ctx.wroteHeader {
 		return
 	}
-	_ = ctx.Status(http.StatusInternalServerError).JSON(Map{
-		"error": err.Error(),
-	})
+	code := http.StatusInternalServerError
+	msg := "internal server error"
+
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) && httpErr.Status >= 400 && httpErr.Status <= 599 {
+		code = httpErr.Status
+		msg = httpErr.Message
+		if msg == "" {
+			msg = http.StatusText(code)
+		}
+	} else if ctx.app.config.Debug {
+		msg = err.Error()
+	} else {
+		log.Printf("[latte] %s %s: %v", ctx.Method(), ctx.Path(), err)
+	}
+
+	_ = ctx.Status(code).JSON(Map{"error": msg})
 }
 
-func defaultNotFoundHandler(ctx *Ctx) {
-	_ = ctx.Status(http.StatusNotFound).JSON(Map{
+func defaultNotFoundHandler(ctx *Ctx) error {
+	return ctx.Status(http.StatusNotFound).JSON(Map{
 		"error": "route not found",
 		"path":  ctx.Path(),
 	})
+}
+
+// Debug reports whether verbose error responses are enabled.
+func (a *App) Debug() bool {
+	return a.config.Debug
+}
+
+// applyDebugFromEnv lets APP_DEBUG / app_debug / app.debug override Config.Debug
+// when the key is present. An absent key keeps the value from Config.
+func (a *App) applyDebugFromEnv() {
+	for _, key := range []string{"APP_DEBUG", "app_debug", "app.debug"} {
+		raw, ok := a.lookupEnv(key)
+		if !ok || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		v, err := strconv.ParseBool(strings.TrimSpace(raw))
+		if err != nil {
+			log.Printf("[latte] warning: %s=%q is not a boolean", key, raw)
+			return
+		}
+		a.config.Debug = v
+		return
+	}
 }
 
 // Use registers global middleware that runs for every request, including 404s.
@@ -312,8 +392,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route := a.matchRoute(r.Method, path, ctx); route != nil {
 		ctx.routePath = route.pattern
 		ctx.handlers = route.handlersFor(a)
-		ctx.Next()
-		a.releaseCtx(ctx)
+		a.finish(ctx, ctx.Next())
 		return
 	}
 
@@ -327,7 +406,15 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Run global middleware followed by the 404 handler.
 	ctx.handlers = a.notFoundHandlers()
-	ctx.Next()
+	a.finish(ctx, ctx.Next())
+}
+
+// finish reports a handler error when the response is still unwritten, then
+// returns the context to the pool.
+func (a *App) finish(ctx *Ctx, err error) {
+	if err != nil && !ctx.wroteHeader {
+		a.errorHandler(ctx, err)
+	}
 	a.releaseCtx(ctx)
 }
 
@@ -394,12 +481,19 @@ func (a *App) ListenTLS(addr, certFile, keyFile string) error {
 	return err
 }
 
-// ListenWithGracefulShutdown starts the server and waits for SIGINT/SIGTERM to shut down cleanly.
+// Run starts the HTTP server and shuts it down cleanly on SIGINT or SIGTERM.
 // In-flight requests get up to timeout (default 10s) to finish.
-func (a *App) ListenWithGracefulShutdown(addr string, timeout ...time.Duration) error {
-	grace := 10 * time.Second
-	if len(timeout) > 0 && timeout[0] > 0 {
-		grace = timeout[0]
+//
+// The listen address defaults to ":3000". These forms are equivalent:
+//
+//	app.Run()
+//	app.Run(":3000")
+//	app.Run("3000")
+//	app.Run(":8080", 30*time.Second)
+func (a *App) Run(args ...any) error {
+	addr, grace, err := parseRunArgs(args)
+	if err != nil {
+		return err
 	}
 
 	errCh := make(chan error, 1)
@@ -419,6 +513,29 @@ func (a *App) ListenWithGracefulShutdown(addr string, timeout ...time.Duration) 
 		defer cancel()
 		return a.Shutdown(ctx)
 	}
+}
+
+// parseRunArgs accepts an optional address string and an optional shutdown timeout.
+func parseRunArgs(args []any) (addr string, grace time.Duration, err error) {
+	addr = defaultRunAddr
+	grace = defaultShutdownTimeout
+	for _, arg := range args {
+		switch v := arg.(type) {
+		case string:
+			if v == "" {
+				addr = defaultRunAddr
+			} else {
+				addr = normalizeAddr(v)
+			}
+		case time.Duration:
+			if v > 0 {
+				grace = v
+			}
+		default:
+			return "", 0, fmt.Errorf("latte: Run accepts an address and an optional timeout, got %T", arg)
+		}
+	}
+	return addr, grace, nil
 }
 
 // Shutdown gracefully shuts down the active HTTP server.
@@ -461,5 +578,5 @@ func (a *App) printBanner(addr string) {
 	a.mu.Lock()
 	n := len(a.routes)
 	a.mu.Unlock()
-	fmt.Printf("⚡ latte running on http://localhost%s (routes: %d)\n", addr, n)
+	fmt.Printf("latte running on http://localhost%s (routes: %d)\n", addr, n)
 }

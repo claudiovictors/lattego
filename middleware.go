@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -49,11 +50,11 @@ func Logger(cfg ...LoggerConfig) HandlerFunc {
 	}
 	aw := newAsyncWriter(out)
 
-	return func(ctx *Ctx) {
+	return func(ctx *Ctx) error {
 		start := time.Now()
-		ctx.Next()
+		err := ctx.Next()
 		if skip != nil && skip(ctx) {
-			return
+			return err
 		}
 		latency := time.Since(start)
 
@@ -73,6 +74,7 @@ func Logger(cfg ...LoggerConfig) HandlerFunc {
 		b = append(b, '\n')
 		*bp = b
 		aw.ch <- bp
+		return err
 	}
 }
 
@@ -116,7 +118,7 @@ func (aw *asyncWriter) loop(out io.Writer) {
 // Recover catches panics in downstream handlers and returns a 500 response instead of crashing.
 // Without a custom onPanic callback, the panic value and stack trace are logged.
 func Recover(onPanic ...func(*Ctx, any)) HandlerFunc {
-	return func(ctx *Ctx) {
+	return func(ctx *Ctx) error {
 		defer func() {
 			rec := recover()
 			if rec == nil {
@@ -133,12 +135,16 @@ func Recover(onPanic ...func(*Ctx, any)) HandlerFunc {
 			}
 			log.Printf("[latte] panic recovered on %s %s: %v\n%s", ctx.Method(), ctx.Path(), rec, debug.Stack())
 			if !ctx.wroteHeader {
+				msg := "internal server error"
+				if ctx.app.config.Debug {
+					msg = fmt.Sprint(rec)
+				}
 				_ = ctx.Status(http.StatusInternalServerError).JSON(Map{
-					"error": "internal server error",
+					"error": msg,
 				})
 			}
 		}()
-		ctx.Next()
+		return ctx.Next()
 	}
 }
 
@@ -205,7 +211,7 @@ func CORS(cfg ...CORSConfig) HandlerFunc {
 	credVal := []string{"true"}
 	maxAgeVal := []string{strconv.Itoa(c.MaxAge)}
 
-	return func(ctx *Ctx) {
+	return func(ctx *Ctx) error {
 		h := ctx.w.Header()
 		origin := ctx.Header("Origin")
 
@@ -236,11 +242,10 @@ func CORS(cfg ...CORSConfig) HandlerFunc {
 		}
 
 		if ctx.Method() == http.MethodOptions {
-			_ = ctx.SendStatus(http.StatusNoContent)
 			ctx.Abort()
-			return
+			return ctx.SendStatus(http.StatusNoContent)
 		}
-		ctx.Next()
+		return ctx.Next()
 	}
 }
 
@@ -260,14 +265,14 @@ func RequestID(headerName ...string) HandlerFunc {
 	prefix := hex.EncodeToString(prefixBytes[:]) + "-"
 	var seq atomic.Uint64
 
-	return func(ctx *Ctx) {
+	return func(ctx *Ctx) error {
 		id := ctx.Header(hdr)
 		if id == "" || len(id) > 128 {
 			id = prefix + strconv.FormatUint(seq.Add(1), 10)
 		}
 		ctx.Set("request_id", id)
 		ctx.w.Header()[hdr] = []string{id}
-		ctx.Next()
+		return ctx.Next()
 	}
 }
 
@@ -280,13 +285,13 @@ func SecureHeaders() HandlerFunc {
 	xss := []string{"1; mode=block"}
 	referrer := []string{"strict-origin-when-cross-origin"}
 
-	return func(ctx *Ctx) {
+	return func(ctx *Ctx) error {
 		h := ctx.w.Header()
 		h["X-Content-Type-Options"] = nosniff
 		h["X-Frame-Options"] = deny
 		h["X-Xss-Protection"] = xss
 		h["Referrer-Policy"] = referrer
-		ctx.Next()
+		return ctx.Next()
 	}
 }
 
@@ -302,28 +307,28 @@ func BasicAuth(validator func(username, password string) bool, realm ...string) 
 	}
 	challenge := `Basic realm="` + strings.ReplaceAll(r, `"`, `\"`) + `"`
 
-	return func(ctx *Ctx) {
+	return func(ctx *Ctx) error {
 		const prefix = "Basic "
 		auth := ctx.Header("Authorization")
 		if len(auth) < len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
 			ctx.SetHeader("WWW-Authenticate", challenge)
 			ctx.AbortWithJSON(http.StatusUnauthorized, Map{"error": "unauthorized"})
-			return
+			return nil
 		}
 		decoded, err := base64.StdEncoding.DecodeString(auth[len(prefix):])
 		if err != nil {
 			ctx.SetHeader("WWW-Authenticate", challenge)
 			ctx.AbortWithJSON(http.StatusUnauthorized, Map{"error": "invalid authorization header"})
-			return
+			return nil
 		}
 		user, pass, ok := strings.Cut(string(decoded), ":")
 		if !ok || validator == nil || !validator(user, pass) {
 			ctx.SetHeader("WWW-Authenticate", challenge)
 			ctx.AbortWithJSON(http.StatusUnauthorized, Map{"error": "invalid credentials"})
-			return
+			return nil
 		}
 		ctx.Set("username", user)
-		ctx.Next()
+		return ctx.Next()
 	}
 }
 
@@ -344,16 +349,16 @@ func WebhookHMAC(secret string, headerName ...string) HandlerFunc {
 	}
 	secretBytes := []byte(secret)
 
-	return func(ctx *Ctx) {
+	return func(ctx *Ctx) error {
 		sig := strings.TrimSpace(ctx.Header(hdr))
 		if sig == "" {
 			ctx.AbortWithJSON(http.StatusUnauthorized, Map{"error": "missing webhook signature"})
-			return
+			return nil
 		}
 		gotMAC, err := hex.DecodeString(strings.TrimPrefix(sig, "sha256="))
 		if err != nil {
 			ctx.AbortWithJSON(http.StatusUnauthorized, Map{"error": "malformed webhook signature"})
-			return
+			return nil
 		}
 
 		body, err := ctx.BodyE()
@@ -361,19 +366,19 @@ func WebhookHMAC(secret string, headerName ...string) HandlerFunc {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
 				ctx.AbortWithJSON(http.StatusRequestEntityTooLarge, Map{"error": "payload too large"})
-				return
+				return nil
 			}
 			ctx.AbortWithJSON(http.StatusBadRequest, Map{"error": "could not read body"})
-			return
+			return nil
 		}
 
 		mac := hmac.New(sha256.New, secretBytes)
 		mac.Write(body)
 		if !hmac.Equal(gotMAC, mac.Sum(nil)) {
 			ctx.AbortWithJSON(http.StatusUnauthorized, Map{"error": "invalid webhook signature"})
-			return
+			return nil
 		}
-		ctx.Next()
+		return ctx.Next()
 	}
 }
 
@@ -404,7 +409,7 @@ func RateLimit(maxRequests int, window time.Duration) HandlerFunc {
 		lastPrune = time.Now()
 	)
 
-	return func(ctx *Ctx) {
+	return func(ctx *Ctx) error {
 		ip := ctx.IP()
 		now := time.Now()
 
@@ -427,8 +432,7 @@ func RateLimit(maxRequests int, window time.Duration) HandlerFunc {
 			b.count = 1
 			b.reset = now.Add(window)
 			mu.Unlock()
-			ctx.Next()
-			return
+			return ctx.Next()
 		}
 
 		if b.count >= maxRequests {
@@ -439,11 +443,11 @@ func RateLimit(maxRequests int, window time.Duration) HandlerFunc {
 			}
 			ctx.SetHeader("Retry-After", strconv.Itoa(retryAfter))
 			ctx.AbortWithJSON(http.StatusTooManyRequests, Map{"error": "rate limit exceeded"})
-			return
+			return nil
 		}
 
 		b.count++
 		mu.Unlock()
-		ctx.Next()
+		return ctx.Next()
 	}
 }

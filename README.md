@@ -29,7 +29,7 @@
 - **Pooled Context (`*latte.Ctx`)**: Request contexts and response buffers are recycled via `sync.Pool`, storing up to 16 route parameters inline without heap allocations.
 - **Zero External Core Dependencies**: Routing, context, middlewares, templates, static serving, and `.env` parsing rely strictly on Go's standard library. Only [`github.com/BurntSushi/toml`](https://github.com/BurntSushi/toml) is used for `.toml` configuration files.
 - **Clean, Composable Middleware**: Apply middlewares globally (`app.Use`), per-group (`app.Group`), per-scope (`app.With`), or fluently on a route (`route.Use`) — no messy trailing positional arguments.
-- **Batteries Included**: Built-in `Logger`, `Recover`, `CORS`, `RequestID`, `SecureHeaders`, `BasicAuth`, `WebhookHMAC`, `RateLimit`, file uploads (`ctx.Move`), struct binding (`ctx.Bind`), body size limits, and graceful shutdown.
+- **Batteries Included**: Built-in `Logger`, `Recover`, `CORS`, `RequestID`, `SecureHeaders`, `BasicAuth`, `WebhookHMAC`, `RateLimit`, session & JWT auth, file uploads (`ctx.Move`), struct binding (`ctx.Bind`), body size limits, and graceful shutdown.
 - **AI-Friendly**: Ships with [`llms.txt`](llms.txt) so Cursor, Claude Code, GitHub Copilot, and Windsurf understand latte's exact idioms immediately.
 
 ---
@@ -73,7 +73,6 @@ package main
 
 import (
 	"log"
-	"net/http"
 
 	latte "github.com/claudiovictors/latte-go"
 )
@@ -90,27 +89,25 @@ func main() {
 	// Read configuration once at startup, not on every request.
 	title := app.Env("APP_NAME", "Hello, latte!")
 
-	app.GET("/", func(ctx *latte.Ctx) {
-		_ = ctx.Render("index", latte.Map{
+	app.GET("/", func(ctx *latte.Ctx) error {
+		return ctx.Render("index", latte.Map{
 			"title": title,
 		})
 	})
 
-	app.GET("/users/:id", func(ctx *latte.Ctx) {
+	app.GET("/users/:id", func(ctx *latte.Ctx) error {
 		id, err := ctx.ParamIntOk("id")
 		if err != nil {
-			_ = ctx.Status(http.StatusNotFound).Map(latte.Map{
+			return ctx.Status(http.StatusNotFound).Map(latte.Map{
 				"message": "user not found",
 			})
-			return
 		}
-
-		_ = ctx.JSON(http.StatusOK, latte.Map{
+		return ctx.JSON(http.StatusOK, latte.Map{
 			"id": id,
 		})
 	})
 
-	log.Fatal(app.ListenWithGracefulShutdown(":8080"))
+	log.Fatal(app.Run()) // default :3000 (also: app.Run(":8080") or app.Run("8080"))
 }
 ```
 
@@ -133,8 +130,8 @@ app.HEAD("/health", healthHead)
 app.WEBHOOK("/hooks/stripe", handleStripeWebhook)
 
 // Match all standard HTTP methods
-app.ANY("/ping", func(ctx *latte.Ctx) {
-	_ = ctx.Text(ctx.Method())
+app.ANY("/ping", func(ctx *latte.Ctx) error {
+	return ctx.Text(ctx.Method())
 })
 
 // Match specific methods
@@ -178,20 +175,20 @@ admin.DELETE("/users/:id", banUser)
 
 ## Middleware
 
-Every middleware uses the exact same `func(ctx *latte.Ctx)` signature as route handlers. Call `ctx.Next()` to continue, or call `ctx.Abort*()` to stop the chain:
+Every middleware uses the exact same `func(ctx *latte.Ctx) error` signature as route handlers. Call `ctx.Next()` to continue, or call `ctx.Abort*()` to stop the chain. Return an error to stop the chain and let the app error handler respond (when nothing was written yet).
 
 ```go
-func authMiddleware(ctx *latte.Ctx) {
+func authMiddleware(ctx *latte.Ctx) error {
 	if ctx.Header("Authorization") == "" {
 		ctx.AbortWithJSON(401, latte.Map{"error": "unauthorized"})
-		return
+		return nil
 	}
 	ctx.Set("user_id", "usr_42")
-	ctx.Next()
+	return ctx.Next()
 }
 ```
 
-> A middleware that returns without calling `ctx.Next()` does **not** stop the chain; the next handler still runs. Use `ctx.Abort()` (or `AbortWithJSON` / `AbortWithStatus`) to stop it.
+> A middleware that returns without calling `ctx.Next()` still lets the chain continue, unless it wrote a response, called `Abort()`, or returned a non-nil error. Use `ctx.Abort()` (or `AbortWithJSON` / `AbortWithStatus`) to stop it without writing an error.
 
 ### Four Clean Ways to Apply Middleware
 
@@ -221,6 +218,9 @@ v1 := app.Group("/v1", authMiddleware)
 | `latte.BasicAuth(fn)` | HTTP Basic Authentication; use `latte.ConstantTimeEquals` in your validator |
 | `latte.WebhookHMAC(secret)` | Validates `sha256=<hex>` HMAC signatures (`X-Hub-Signature-256`) |
 | `latte.RateLimit(n, win)` | Per-IP fixed-window rate limiter returning `429 Too Many Requests` |
+| `latte.UseSession(cfg)` | Signed cookie session (load + auto-save on change). Put it before any handler that uses `ctx.Session()` |
+| `latte.SessionAuth()` | Requires a logged-in session (`user_id` by default), else `401` |
+| `latte.JWT(cfg)` | Verifies an HS256 `Authorization: Bearer <token>` (or cookie) and stores claims in `ctx` |
 
 ### Logger Options
 
@@ -232,6 +232,54 @@ app.Use(latte.Logger(latte.LoggerConfig{
 	},
 }))
 ```
+
+### Session auth (cookie)
+
+`UseSession` loads a signed, HttpOnly cookie session and saves it only when changed. `SessionAuth` blocks requests that are not logged in.
+
+```go
+app := latte.New()
+app.Use(latte.UseSession(latte.SessionConfig{Secret: app.Env("APP_KEY")}))
+
+app.POST("/login", func(ctx *latte.Ctx) error {
+	ctx.Session().Set("user_id", "usr_42") // marks the session dirty (saved on response)
+	return ctx.JSON(latte.Map{"ok": true})
+})
+
+app.POST("/logout", func(ctx *latte.Ctx) error {
+	ctx.Session().Destroy()
+	return ctx.SendStatus(204)
+})
+
+app.With(latte.SessionAuth()).GET("/me", func(ctx *latte.Ctx) error {
+	return ctx.JSON(latte.Map{"user_id": ctx.Session().GetString("user_id")})
+})
+```
+
+`ctx.Session()` gives a per-request bag (`Get`/`GetString`/`Set`/`Delete`/`Destroy`/`Has`). Values must be JSON-serializable and persist only when `UseSession` is registered.
+
+### JWT auth (HS256)
+
+```go
+secret := app.Env("JWT_SECRET")
+
+// Issue a token
+app.POST("/login", func(ctx *latte.Ctx) error {
+	token, err := latte.SignJWT(secret, latte.Map{"sub": "usr_42"}, 24*time.Hour)
+	if err != nil {
+		return err
+	}
+	return ctx.JSON(latte.Map{"token": token})
+})
+
+// Protect routes (Authorization: Bearer <token>)
+app.With(latte.JWT(latte.JWTConfig{Secret: secret})).GET("/me", func(ctx *latte.Ctx) error {
+	claims := ctx.Get("jwt").(latte.Map) // full claims; "sub" is also stored as "user_id"
+	return ctx.JSON(latte.Map{"user_id": ctx.GetString("user_id"), "claims": claims})
+})
+```
+
+`JWTConfig` also accepts `Issuer` (validates `iss`), `CookieName` (read token from a cookie), and `ContextKey` (defaults to `"jwt"`). Use `latte.ParseJWT(secret, token)` to verify a token manually.
 
 ---
 
@@ -274,8 +322,7 @@ name := ctx.Form("name")
 age := ctx.FormInt("age")
 file := ctx.FormFile("avatar")
 if file == nil {
-	_ = ctx.Status(400).Map(latte.Map{"error": "avatar is required"})
-	return
+	return ctx.Status(400).Map(latte.Map{"error": "avatar is required"})
 }
 savedPath, err := ctx.Move("uploads", file) // Sanitizes filename & creates dir safely
 
@@ -286,8 +333,7 @@ body, readErr := ctx.BodyE() // also returns read errors, e.g. body too large
 
 var input CreateUserInput
 if err := ctx.Bind(&input); err != nil {
-	_ = ctx.Status(400).Map(latte.Map{"error": err.Error()})
-	return
+	return ctx.Status(400).Map(latte.Map{"error": err.Error()})
 }
 ```
 
@@ -359,7 +405,8 @@ app := latte.New(latte.Config{
 
 - **Body limits**: bodies larger than `MaxBodyBytes` make `ctx.BodyE()`, `ctx.BindJSON()` and `ctx.Bind()` return an `*http.MaxBytesError` instead of silently truncating the payload. `WebhookHMAC` answers `413` in that case.
 - **Client IP**: by default `ctx.IP()` uses the TCP peer address. With `TrustProxyHeaders: true` it reads `X-Forwarded-For` and `X-Real-IP` first. Enable it only behind Nginx, Caddy or a load balancer; otherwise clients can fake their IP and bypass `RateLimit`.
-- **Graceful shutdown**: `app.ListenWithGracefulShutdown(":8080")` waits for `SIGINT`/`SIGTERM` and gives in-flight requests up to 10 seconds (configurable) to finish.
+- **Debug mode**: `Config.Debug` (or `APP_DEBUG` / `app_debug` / `app.debug` in env/config) shows internal error details in responses. Keep it `false` in production.
+- **Graceful shutdown**: `app.Run()` (default `:3000`) listens and waits for `SIGINT`/`SIGTERM`, giving in-flight requests up to 10 seconds to finish. You can pass an address and/or timeout: `app.Run(":8080")`, `app.Run("8080")`, `app.Run(":8080", 30*time.Second)`. For a plain server without signal handling use `app.Listen(":8080")` / `app.ListenTLS(":8443", "cert.pem", "key.pem")`.
 
 ---
 

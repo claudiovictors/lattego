@@ -104,6 +104,7 @@ type Ctx struct {
 	bodyLimited bool
 	formParsed  bool
 	locals      map[string]any
+	session     *Session
 }
 
 func (c *Ctx) reset(w http.ResponseWriter, r *http.Request, path string) {
@@ -126,6 +127,7 @@ func (c *Ctx) reset(w http.ResponseWriter, r *http.Request, path string) {
 	c.bodyRead = false
 	c.bodyLimited = false
 	c.formParsed = false
+	c.session = nil
 }
 
 // clear drops references so pooled contexts do not keep request data alive.
@@ -139,6 +141,16 @@ func (c *Ctx) clear() {
 	if len(c.locals) > 0 {
 		clear(c.locals)
 	}
+	c.session = nil
+}
+
+// Session returns the request session.
+// Values persist only when the Session middleware is registered.
+func (c *Ctx) Session() *Session {
+	if c.session == nil {
+		c.session = newSession()
+	}
+	return c.session
 }
 
 func (c *Ctx) setParam(key, val string) {
@@ -171,19 +183,33 @@ func (c *Ctx) rollbackParams(count int) {
 
 // Next runs the remaining middleware and the route handler.
 //
-// Middleware that does not call Next still lets the chain continue after it
-// returns; call Abort to stop the chain.
-func (c *Ctx) Next() {
+// A middleware that returns without calling Next does not stop the chain,
+// unless it already wrote a response or returned a non-nil error. Call Abort
+// to stop the chain without writing. A non-nil error also stops the chain and,
+// when nothing has been written, is handled by the app error handler.
+func (c *Ctx) Next() error {
 	c.index++
 	for c.index < len(c.handlers) {
 		if c.aborted {
-			return
+			return nil
 		}
-		if h := c.handlers[c.index]; h != nil {
-			h(c)
+		h := c.handlers[c.index]
+		if h == nil {
+			c.index++
+			continue
+		}
+		start := c.index
+		err := h(c)
+		// Next was called: the rest of the chain already ran inside h.
+		if c.index != start {
+			return err
+		}
+		if err != nil || c.aborted || c.wroteHeader {
+			return err
 		}
 		c.index++
 	}
+	return nil
 }
 
 // Abort prevents any remaining middleware or handlers in the chain from running.
@@ -870,7 +896,6 @@ func (c *Ctx) JSON(args ...any) error {
 	enc := json.NewEncoder(buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(data); err != nil {
-		c.app.errorHandler(c, err)
 		return err
 	}
 
@@ -954,9 +979,7 @@ func (c *Ctx) HTML(html string) error {
 // The template is rendered into a buffer first, so a render error never sends a half page.
 func (c *Ctx) Render(name string, data ...any) error {
 	if c.app.templates == nil {
-		err := errors.New("latte: template engine not configured (set Config.View)")
-		c.app.errorHandler(c, err)
-		return err
+		return errors.New("latte: template engine not configured (set Config.View)")
 	}
 
 	var model any
@@ -968,7 +991,6 @@ func (c *Ctx) Render(name string, data ...any) error {
 	defer c.app.putBuffer(buf)
 
 	if err := c.app.templates.render(buf, name, model); err != nil {
-		c.app.errorHandler(c, err)
 		return err
 	}
 

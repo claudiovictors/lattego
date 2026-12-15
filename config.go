@@ -108,6 +108,17 @@ func (a *App) BindConfig(dst any) error {
 	return err
 }
 
+// lookupEnv reports whether key is set in the OS environment or a loaded config file.
+func (a *App) lookupEnv(key string) (string, bool) {
+	if v, ok := os.LookupEnv(key); ok {
+		return v, true
+	}
+	a.envStore.mu.RLock()
+	v, ok := a.envStore.values[key]
+	a.envStore.mu.RUnlock()
+	return v, ok
+}
+
 // Env returns a configuration value. Lookup order: OS environment, then
 // loaded .env/.toml values, then the optional default.
 //
