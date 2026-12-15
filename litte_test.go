@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	latte "github.com/claudiovictors/latte-go"
+	latte "github.com/claudiovictors/lattego"
 )
 
 // --- helpers ---

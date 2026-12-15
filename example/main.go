@@ -7,7 +7,7 @@ import (
 	"log"
 	"net/http"
 
-	latte "github.com/claudiovictors/latte-go"
+	latte "github.com/claudiovictors/lattego"
 )
 
 // authMiddleware rejects requests without an Authorization header.

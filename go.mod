@@ -1,4 +1,4 @@
-module github.com/claudiovictors/latte-go
+module github.com/claudiovictors/lattego
 
 go 1.22
 
