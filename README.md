@@ -345,7 +345,7 @@ if err := ctx.Bind(&input); err != nil {
 
 ```go
 app := latte.New(latte.Config{
-	View:            "views/*.html", // Also supports recursive "views/**/*.html"
+	View:            "views/*.html", // Also supports "views/**/*.html" or a directory like "views"
 	ReloadTemplates: true,           // Development only: re-parse when files change
 	Static:          "public/",      // Directory for static assets
 	StaticPrefix:    "/public",      // Optional URL prefix (defaults to "/")
@@ -359,7 +359,48 @@ Templates are compiled once at startup and rendered into pooled buffers before t
 
 With `ReloadTemplates: true`, latte checks the template files for changes at most twice per second and only re-parses when a file was added, removed or modified. If an edit has a syntax error, the error is returned and the last good templates stay loaded. Leave it `false` in production.
 
-**Built-in template helpers:** `upper`, `lower`, `trim`, `safeHTML`, `json`, `now`, `year`, `formatDate`.
+### Layouts & components
+
+`View` can point to a nested template tree. Folders named `layouts`/`layout` are treated as layouts, and `components`/`partials`/`shared`/`includes` as shared templates. Files under other folders (e.g. `pages/`) are pages.
+
+```
+views/
+├── components/
+│   ├── header.html
+│   └── sidebar.html
+├── layouts/
+│   └── main.html
+└── pages/
+    ├── index.html
+    └── transactions.html
+```
+
+```html
+<!-- layouts/main.html -->
+{{define "main"}}
+<html><body>
+  {{template "header" .}}
+  <main>{{template "content" .}}</main>
+</body></html>
+{{end}}
+
+<!-- components/header.html -->
+{{define "header"}}<header>{{.title}}</header>{{end}}
+
+<!-- pages/transactions.html -->
+{{define "content"}}<h1>Movimentações</h1>{{end}}
+```
+
+```go
+// Renders pages/transactions.html inside the layout.
+ctx.Render("pages/transactions", latte.M{"title": "Movimentações | Konta"})
+// Also works by base name when unambiguous:
+ctx.Render("transactions", latte.M{"title": "Movimentações | Konta"})
+```
+
+Each page is compiled against the shared layout/component set, so different pages can define the same block name (like `content`) without collisions.
+
+**Built-in template helpers:** `upper`, `lower`, `trim`, `safeHTML`, `json`, `now`, `year`, `formatDate`, `contains`, `hasPrefix`, `hasSuffix`, `join`, `sprintf`.
 
 Static files are only checked when no dynamic route matches, and directories are served only when they contain an `index.html` (no directory listings).
 

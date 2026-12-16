@@ -824,6 +824,63 @@ func TestTemplateReload(t *testing.T) {
 	}
 }
 
+func TestTemplateLayoutsComponents(t *testing.T) {
+	tmp := t.TempDir()
+	for _, d := range []string{"layouts", "components", "pages"} {
+		if err := os.MkdirAll(filepath.Join(tmp, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(tmp, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("layouts/main.html", `{{define "main"}}<html><body>{{template "header" .}}<main>{{template "content" .}}</main></body></html>{{end}}`)
+	write("components/header.html", `{{define "header"}}<header>{{.title}}</header>{{end}}`)
+	write("pages/index.html", `{{define "content"}}<h1>Index</h1>{{end}}`)
+	write("pages/transactions.html", `{{define "content"}}<h1>Transactions</h1>{{end}}`)
+
+	app := latte.New(latte.Config{DisableBanner: true, View: filepath.Join(tmp, "**", "*.html")})
+	app.GET("/tx", func(ctx *latte.Ctx) error {
+		return ctx.Render("pages/transactions", latte.Map{"title": "Movimentações | Konta"})
+	})
+	app.GET("/index", func(ctx *latte.Ctx) error {
+		return ctx.Render("pages/index", latte.Map{"title": "Home"})
+	})
+	app.GET("/base", func(ctx *latte.Ctx) error {
+		// allow resolving by base name too
+		return ctx.Render("transactions", latte.Map{"title": "Base"})
+	})
+
+	rec := do(app, http.MethodGet, "/tx", nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Transactions</h1>") || !strings.Contains(rec.Body.String(), "<header>Movimentações | Konta</header>") {
+		t.Fatalf("layout render failed: %d %q", rec.Code, rec.Body.String())
+	}
+	rec = do(app, http.MethodGet, "/index", nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Index</h1>") || !strings.Contains(rec.Body.String(), "<header>Home</header>") {
+		t.Fatalf("index render failed: %d %q", rec.Code, rec.Body.String())
+	}
+	rec = do(app, http.MethodGet, "/base", nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Transactions</h1>") {
+		t.Fatalf("base-name render failed: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestTemplateDirectoryView(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "hello.html"), []byte("Hello {{.}}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app := latte.New(latte.Config{DisableBanner: true, View: tmp})
+	app.GET("/", func(ctx *latte.Ctx) error { return ctx.Render("hello", "World") })
+	rec := do(app, http.MethodGet, "/", nil)
+	if rec.Code != 200 || rec.Body.String() != "Hello World" {
+		t.Fatalf("dir view render failed: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
 // --- concurrency ---
 
 func TestConcurrentRequests(t *testing.T) {
