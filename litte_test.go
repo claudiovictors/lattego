@@ -868,6 +868,37 @@ func TestTemplateLayoutsComponents(t *testing.T) {
 	}
 }
 
+func TestTemplateLayoutWithTrailingNewlineInPage(t *testing.T) {
+	tmp := t.TempDir()
+	for _, d := range []string{"layouts", "components", "pages"} {
+		if err := os.MkdirAll(filepath.Join(tmp, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(tmp, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Plain layout with no {{define "main"}} wrapper.
+	write("layouts/main.html", `<html><body>{{template "header" .}}<main>{{template "content" .}}</main></body></html>`)
+	write("components/header.html", `{{define "header"}}<header>{{.title}}</header>{{end}}`)
+	// Trailing newline outside {{define}} must not make the page "non-empty".
+	write("pages/index.html", "{{define \"content\"}}<h1>Index {{.title}}</h1>{{end}}\n")
+
+	app := latte.New(latte.Config{DisableBanner: true, View: filepath.Join(tmp, "**", "*.html")})
+	app.GET("/", func(ctx *latte.Ctx) error {
+		return ctx.Render("pages/index", latte.Map{"title": "Home"})
+	})
+
+	rec := do(app, http.MethodGet, "/", nil)
+	body := rec.Body.String()
+	if rec.Code != 200 || !strings.Contains(body, "<h1>Index Home</h1>") || !strings.Contains(body, "<header>Home</header>") || !strings.Contains(body, "<html>") {
+		t.Fatalf("layout render with trailing newline failed: %d %q", rec.Code, body)
+	}
+}
+
 func TestTemplateDirectoryView(t *testing.T) {
 	tmp := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tmp, "hello.html"), []byte("Hello {{.}}"), 0o644); err != nil {

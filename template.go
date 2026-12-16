@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"text/template/parse"
 	"time"
 )
 
@@ -444,7 +445,22 @@ func isEmptyTemplate(t *template.Template) bool {
 	if t == nil || t.Tree == nil || t.Tree.Root == nil {
 		return true
 	}
-	return len(t.Tree.Root.Nodes) == 0
+	if len(t.Tree.Root.Nodes) == 0 {
+		return true
+	}
+	// A template that contains only whitespace text nodes (e.g. a trailing
+	// newline outside {{define}} blocks) is effectively empty. Treating it as
+	// empty lets executeTemplate fall back to a layout entrypoint.
+	for _, n := range t.Tree.Root.Nodes {
+		text, ok := n.(*parse.TextNode)
+		if !ok {
+			return false
+		}
+		if len(strings.TrimSpace(string(text.Text))) > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveTemplateFiles expands the View pattern. It supports normal globs
